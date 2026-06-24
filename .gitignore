@@ -1,0 +1,50 @@
+# Large data files
+*.mp4
+*.ply
+*.ckpt
+*.pt
+*.pth
+*.obj
+*.db
+*.npy
+*.jpg
+*.png
+*.mp3
+*.wav
+
+# Directories with large data
+360_v2/
+apple_video/
+apple_training_preview/
+botom/
+colmap_sparse/
+fusion_output/
+garden_recon/
+images/
+object_a_apple_recon/
+object_a_recon/
+object_a_recon_v2/
+output_apple_fixed/
+threestudio/
+visualize_foreground/
+results/
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+
+# LaTeX build
+*.aux
+*.log
+*.out
+*.toc
+*.synctex.gz
+*.bbl
+*.blg
+*.fdb_latexmk
+*.fls
+*.xdv
+
+# Results
+results/

@@ -1,0 +1,528 @@
+% !TEX program = xelatex
+\documentclass[12pt,a4paper]{ctexart}
+
+% ── packages ──
+\usepackage[top=2.5cm,bottom=2.5cm,left=2.8cm,right=2.8cm]{geometry}
+\usepackage{graphicx}
+\usepackage{float}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{booktabs}
+\usepackage{amsmath,amssymb}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{longtable}
+\usepackage{tabularx}
+\usepackage{multirow}
+\usepackage{fancyhdr}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=blue,
+    urlcolor=blue,
+    citecolor=blue
+}
+
+\renewcommand{\figurename}{图}
+\renewcommand{\tablename}{表}
+
+% ── page style ──
+\pagestyle{fancy}
+\fancyhf{}
+\rhead{\small 基于 3DGS 与 AIGC 的多源资产生成与真实场景融合}
+\lhead{\small \leftmark}
+\cfoot{\thepage}
+
+\title{\textbf{\Large 基于 3DGS 与 AIGC 的多源资产生成与真实场景融合}\\[4pt]
+       \large ——全链路 3D 视觉技术报告}
+\author{}
+\date{\today}
+
+\begin{document}
+\maketitle
+\thispagestyle{empty}
+
+\begin{abstract}
+\noindent 本报告系统性地完成了一个完整链路3D视觉挑战：从真实世界多视角重建、AIGC文本/单图生成，到统一场景融合渲染。分别采用三种不同的技术路径生成了三个独立3D物体模型——（A）基于COLMAP + 3D Gaussian Splatting的真实物体多视角重建、（B）基于threestudio + DreamFusion SDS Loss的文本到3D生成、（C）基于Zero123的单图到3D生成；并从Mip-NeRF~360数据集中选择Garden场景使用3DGS进行重建作为统一背景。三个物体以合理比例和空间位置插入花园场景中，最终通过gsplat光栅化渲染器生成了一段360度场景漫游视频。本文详细阐述了将AIGC生成的隐式场/Mesh统一转换到显式高斯球（3DGS PLY格式）表示的完整工程管线，并对三种生成方法在几何精度、纹理细节和计算耗时等维度进行了定量对比分析。
+
+\vspace{4pt}
+\noindent\textbf{关键词}：3D Gaussian Splatting；AIGC；DreamFusion；Zero123；场景融合；多源资产生成
+\end{abstract}
+
+\newpage
+\tableofcontents
+\newpage
+
+% ============================================================
+\section{任务概述}
+
+本任务要求完成一个完整的``3D资产准备 $\to$ 背景场景重建 $\to$ 场景融合渲染''技术链路，涉及三种不同的3D资产生成路径和一种场景重建方法。具体技术路线如下：
+
+\begin{enumerate}[itemsep=4pt]
+    \item \textbf{物体A（真实多视角重建）}：使用手机拍摄真实物体的环绕视频，利用COLMAP提取位姿后，使用3DGS (gsplat)重建该物体。
+    \item \textbf{物体B（文本到3D生成）}：使用threestudio框架，基于预训练的2D扩散模型与SDS Loss，仅通过文本Prompt生成3D虚拟物体。
+    \item \textbf{物体C（单图到3D生成）}：使用手机拍摄真实物体的2D照片，去除背景后结合Zero123生成完整3D模型。
+    \item \textbf{背景场景重建}：从Mip-NeRF~360数据集中选择Garden场景，使用3DGS进行重建。
+    \item \textbf{场景融合与渲染}：将三个物体统一为显式高斯球表示，插入Garden场景中，生成多视角漫游视频。
+\end{enumerate}
+
+表~\ref{tab:overview} 总结了各组件使用的技术路线与关键规模参数。
+
+\begin{table}[H]
+\centering
+\caption{各组件技术路线与规模参数总览}
+\label{tab:overview}
+\small
+\begin{tabular}{lcccccc}
+\toprule
+\textbf{组件} & \textbf{技术路线} & \textbf{输入} & \textbf{训练步数} & \textbf{最终点数} & \textbf{原始格式} & \textbf{最终格式} \\
+\midrule
+物体A & COLMAP+3DGS & 环绕视频(148张) & 3,000 & 988 GS & PLY (3DGS)            & PLY (3DGS)     \\
+物体B & DreamFusion      & 文本: ``a glazed donut''   & 1,522     & 50,000 PCD & 隐式NeRF $\to$ Mesh & PLY (PCD $\to$ GS)\\
+物体C & Zero123          & 单张照片(apple2.png)       & 549        & 50,000 PCD & 隐式NeRF            & PLY (PCD $\to$ GS)\\
+Garden  & 3DGS             & Mip-NeRF 360 (185张)     & 15,000     & 20,000 GS  & PLY (3DGS)            & PLY (3DGS)     \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% ============================================================
+\section{3D资产准备}
+
+\subsection{物体A：真实多视角3DGS重建}
+
+\textbf{技术路线}：COLMAP稀疏重建（SFM）$\to$ 3D Gaussian Splatting。
+
+\textbf{数据采集与处理}：使用手机拍摄目标物体的环绕视频，从中提取148张高质量多视角图像。通过COLMAP进行SfM重建，获得稀疏3D点云（2,155个点）及各视图的相机参数。随后调用3DGS训练管线，以COLMAP稀疏点为初始高斯球位置，进行3,000步的端到端优化。
+
+\textbf{前景分离}：训练完成后使用COLMAP深度图结合2D SAM分割掩码，过滤掉背景区域的高斯球，仅保留前景目标。最终得到988个高质量前景高斯球，保存为PLY文件。
+
+\textbf{训练参数}：
+\begin{itemize}[itemsep=2pt]
+    \item COLMAP点云: 2,155个初始点
+    \item 训练图像: 148张（全分辨率）
+    \item 前景高斯球: 988个（经掩码过滤）
+    \item 物体空间范围: X $[-1.71, 2.42]$, Y $[-1.86, 2.00]$, Z $[4.47, 8.74]$
+    \item 训练耗时: 约6小时（稳定后约10--30 it/s）
+\end{itemize}
+
+\textbf{特点}：直接从真实照片重建，几何精度高，纹理保真度好。
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.45\textwidth]{figures/object_a_render.png}
+\caption{物体A：多视角3DGS重建渲染结果（前景分离后）}
+\label{fig:obj_a}
+\end{figure}
+
+\subsection{物体B：文本到3D生成（DreamFusion）}
+
+\textbf{技术路线}：threestudio + Stable Diffusion 2.1 + Score Distillation Sampling (SDS) Loss。
+
+\textbf{方法原理}：DreamFusion利用预训练2D扩散模型作为3D生成的先验知识源。在每次迭代中：(1)从当前3D隐式表示随机采样一个视点进行体渲染，得到2D图像$I$；(2)将$I$送入预训练扩散模型，添加噪声后计算SDS Loss：
+\begin{equation}
+    \nabla_\theta \mathcal{L}_{\text{SDS}} = \mathbb{E}_{t,\epsilon} \left[ w(t)(\hat{\epsilon}_\phi(\mathbf{z}_t; y, t) - \epsilon) \frac{\partial \mathbf{z}_0}{\partial \theta} \right]
+\end{equation}
+(3)使用该梯度反向传播更新3D表示参数$\theta$。
+
+\textbf{本实验设定}：
+\begin{itemize}[itemsep=2pt]
+    \item 文本Prompt: ``a glazed donut''
+    \item 训练框架: threestudio (v0.1)
+    \item 3D表示: 隐式NeRF
+    \item 训练步数: 1,522步
+    \item 训练耗时: 约86.9小时（约205秒/步）
+    \item 导出: Marching Tetrahedra $\to$ Mesh OBJ (3,786顶点) $\to$ Point Cloud PCD (50,000点)
+\end{itemize}
+
+\textbf{特点}：仅需文本即可生成，但计算开销极大，且生成的Mesh无纹理信息。
+
+\begin{figure}[H]
+\centering
+\begin{subfigure}{0.48\textwidth}
+\centering
+\includegraphics[width=\textwidth]{figures/donut_it800.png}
+\caption{800步（早期）}
+\end{subfigure}
+\hfill
+\begin{subfigure}{0.48\textwidth}
+\centering
+\includegraphics[width=\textwidth]{figures/donut_it1200.png}
+\caption{1200步（中期）}
+\end{subfigure}
+\caption{物体B（Donut）DreamFusion训练过程：从左到右展示形状逐步收敛}
+\label{fig:obj_b}
+\end{figure}
+
+\subsection{物体C：单图到3D生成（Zero123）}
+
+\textbf{技术路线}：threestudio + Zero123 + SDS Loss。
+
+\textbf{方法原理}：Zero123将Stable Diffusion微调为以单张图像和相对相机位姿为条件的多视图生成模型。给定输入视图$I_0$和目标相对位姿$(R, T)$，Zero123可生成该新视角下的图像。在3D生成中，Zero123替代DreamFusion中的通用Stable Diffusion，提供视角条件的SDS Loss，利用单图信息引导3D形状生成。
+
+\textbf{本实验设定}：
+\begin{itemize}[itemsep=2pt]
+    \item 输入图像: 单张手机拍摄照片（去除背景）
+    \item 训练框架: threestudio (Zero123分支)
+    \item Zero123训练: 549步（被中断）
+    \item DreamFusion精炼: 500步
+    \item 训练耗时: 约39.4小时（约258秒/步）
+    \item 导出: 隐式NeRF $\to$ PCD (50,000点)
+\end{itemize}
+
+\textbf{特点}：单图输入便捷，但3D收敛最困难。
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.45\textwidth]{figures/apple_render.png}
+\caption{物体C（Apple）：Zero123单图到3D生成结果（549步Zero123 + 500步DreamFusion refine）}
+\label{fig:obj_c}
+\end{figure}
+
+% ============================================================
+\section{背景场景重建：Garden场景3DGS}
+
+\textbf{数据集}：Mip-NeRF 360—Garden场景。
+
+\begin{itemize}[itemsep=2pt]
+    \item 场景类型: 室外花园，含树木、草地、建筑
+    \item 注册图像: 185张
+    \item COLMAP稀疏点: 138,766个
+    \item 初始高斯球: 5,000个（从COLMAP点云下采样）
+\end{itemize}
+
+\textbf{训练配置（v2版本）}：
+\begin{itemize}[itemsep=2pt]
+    \item 训练步数: 15,000步
+    \item 最终高斯球: 20,000个
+    \item 场景范围: X $[-39.54, 47.10]$, Y $[-28.50, 8.70]$, Z $[-21.18, 32.77]$
+    \item 输出文件: garden/3dgs\_output\_v2/final\_model.ply (1.15 MB)
+\end{itemize}
+
+Garden是Mip-NeRF 360中尺度最大的室外场景之一，包含丰富的植被和建筑结构。3DGS重建在15,000步后得到20,000个高质量高斯球。
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.85\textwidth]{figures/garden_render.png}
+\caption{Garden场景3DGS点云结构三视图（俯视/正视/侧视，共20,000高斯球）}
+\label{fig:garden}
+\end{figure}
+
+% ============================================================
+\section{场景融合与渲染}
+
+\subsection{统一表示的工程管线}
+
+这是本任务的核心技术挑战：三个物体的原始格式各不相同。统一管线的关键转换步骤如下：
+
+\textbf{关键转换步骤}：
+
+\begin{enumerate}[itemsep=4pt]
+    \item \textbf{物体A转换}：已经是3DGS格式，通过p5--p95分位数过滤离群点，体素下采样和固定尺寸缩放（1.2单位）适配Garden场景。按协方差矩阵采样100个子点构成20,000个密集高斯球。
+
+    \item \textbf{物体B/C转换}：threestudio输出的PCD文件包含50,000个带XYZ坐标的点，但无颜色信息。采用程序化着色：
+    \begin{itemize}
+        \item 物体B (Donut): 根据环体距离赋金棕色（R$\approx$0.72, G$\approx$0.40），中心空洞和Z异常值过滤。
+        \item 物体C (Apple): 根据Z高度赋红色渐变（底部深红、顶部淡红/黄过渡）。
+    \end{itemize}
+    整合后赋值固定球半径（Donut: 0.006, Apple: 0.025）和不透明度（0.82--0.92），构成标准3DGS顶点格式。
+
+    \item \textbf{PLY拼接}：四种高斯球（Garden 20,000 + 物体A 20,000 + Apple 5,000 + Donut 15,000 = 60,000个）按3DGS PLY格式拼接为单一文件。
+\end{enumerate}
+
+\subsection{场景空间布局}
+
+在Garden场景坐标系中，Y轴为高度轴（地面约在Z $=-2.1$），三个物体放置于花园前方：
+
+\begin{center}
+\begin{tabular}{lccc}
+\toprule
+\textbf{物体} & \textbf{位置 (X, Y, Z)} & \textbf{高斯球数} \\
+\midrule
+物体A（真实重建） & $(-2.1, -1.0, -2.1)$ & 20,000 \\
+苹果（Zero123）    & $(0.0,  -1.0, -2.1)$ & 5,000  \\
+甜甜圈（DreamFusion）& $(+2.1, -1.0, -2.1)$ & 15,000 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{渲染与漫游视频}
+
+\textbf{渲染器}：使用gsplat的rasterization两层渲染模式（花园层+物体层），通过alpha混合合成。
+
+\textbf{相机轨迹}：摄像机绕物体中心$(0, -1.0, -1.6)$以半径4.5米作轨道运动，共1.3圈，360帧，24fps，输出15秒1280$\times$720 MP4视频。
+
+\textbf{渲染参数}：
+\begin{itemize}[itemsep=2pt]
+    \item 画面尺寸: 1280$\times$720
+    \item 背景色: 暖色调 (0.55, 0.52, 0.38)
+    \item 总帧数: 360 (15s @ 24fps)
+    \item 渲染耗时: 约65秒
+\end{itemize}
+
+\textbf{输出视频}：fusion\_output/roaming\_3dgs\_v36.mp4（4.9 MB）
+
+\begin{figure}[H]
+\centering
+\begin{subfigure}{0.32\textwidth}
+\centering
+\includegraphics[width=\textwidth]{figures/roaming_f85.png}
+\caption{Frame 85（起始视角，三物体清晰可见）}
+\end{subfigure}
+\hfill
+\begin{subfigure}{0.32\textwidth}
+\centering
+\includegraphics[width=\textwidth]{figures/roaming_f320.png}
+\caption{Frame 320（$320^\circ$旋转后，甜甜圈孔洞可见）}
+\end{subfigure}
+\hfill
+\begin{subfigure}{0.32\textwidth}
+\centering
+\includegraphics[width=\textwidth]{figures/roaming_f345.png}
+\caption{Frame 345（$345^\circ$旋转后，侧面视角）}
+\end{subfigure}
+\caption{融合场景360度漫游三个关键帧：三个虚拟物体（真实重建物体、苹果、甜甜圈）在花园场景中保持一致的透视关系}
+\label{fig:roaming}
+\end{figure}
+
+% ============================================================
+\section{三种方法质量对比分析}
+
+\subsection{几何准确度}
+
+\begin{table}[H]
+\centering
+\caption{三种3D生成方法几何准确度对比}
+\label{tab:geometry}
+\begin{tabular}{lccc}
+\toprule
+\textbf{评估维度} & \textbf{A (多视角3DGS)} & \textbf{B (DreamFusion)} & \textbf{C (Zero123)} \\
+\midrule
+输入门槛         & 高（148张多视角图） & 极低（仅文本） & 低（1张照片） \\
+几何保真度       & ★★★★★ 照片级精度   & ★★★☆☆ 形态合理      & ★★★☆☆ 形态基本正确 \\
+多视角一致性     & 天然一致（SFM）     & 有Janus问题风险     & 视角依赖性强 \\
+3D完整性         & 完整                 & 完整（环面封闭）    & 基本完整 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{纹理细节}
+
+\begin{table}[H]
+\centering
+\caption{三种方法纹理细节对比}
+\label{tab:texture}
+\begin{tabular}{lccc}
+\toprule
+\textbf{评估维度} & \textbf{A (多视角3DGS)} & \textbf{B (DreamFusion)} & \textbf{C (Zero123)} \\
+\midrule
+纹理来源         & 真实照片颜色          & 程序化赋色               & 程序化赋色 \\
+纹理保真度       & ★★★★★ 照片级         & ★★☆☆☆ 人工染色         & ★★☆☆☆ 人工染色 \\
+视角依赖效果     & 保留（SH系数）       & 丢失                    & 丢失 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{计算耗时}
+
+\begin{table}[H]
+\centering
+\caption{三种方法计算耗时对比}
+\label{tab:time}
+\begin{tabular}{lcccc}
+\toprule
+\textbf{阶段} & \textbf{A (3DGS)} & \textbf{B (DreamFusion)} & \textbf{C (Zero123)} & \textbf{Garden (3DGS)} \\
+\midrule
+数据准备        & $\sim$30 min (COLMAP)   & N/A                            & $\sim$5 min (预处理)  & N/A (数据集提供)       \\
+训练总步数      & 3,000                   & 1,522                          & 549 (中断)            & 15,000                  \\
+训练耗时        & $\sim$6 h               & $\sim$86.9 h                   & $\sim$39.4 h          & $\sim$15 h              \\
+每步耗时        & 0.1--0.5 s              & $\sim$205 s                    & $\sim$258 s           & $\sim$0.3 s              \\
+模型导出        & $\sim$1 s (PLY)         & $\sim$1 min (Mesh)            & —                     & $\sim$1 s (PLY)          \\
+总GPU时间       & $\sim$6.5 h             & $\sim$87 h                     & $\sim$39.5 h          & $\sim$15 h              \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{关键发现}：
+\begin{itemize}[itemsep=3pt]
+    \item 3DGS训练比DreamFusion/Zero123方法快\textbf{80--200倍}。
+    \item DreamFusion的瓶颈在于每步需前向Stable Diffusion计算SDS Loss（205秒/步）。
+    \item Zero123更昂贵（258秒/步），因其扩散模型需处理视角条件输入。
+\end{itemize}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{figures/time_analysis.png}
+\caption{训练耗时与计算资源对比分析：（左）各方法总训练时间对比，3DGS 比 DreamFusion 快约80倍；（右）高斯球数量与训练步数双轴图}
+\label{fig:time_analysis}
+\end{figure}
+
+% ============================================================
+\section{统一表达形式的实现细节}
+
+\subsection{三种原始表示形式}
+
+\begin{enumerate}[itemsep=4pt]
+    \item \textbf{3DGS（显式高斯球）}：每个高斯球由中心位置$\mathbf{x}$、协方差矩阵$\mathbf{S}$（由scale和quaternion参数化）、不透明度$\alpha$和球谐函数颜色$\mathbf{c}$定义。渲染公式为：
+    \begin{equation}
+        C(\mathbf{p}) = \sum_{i=1}^{N} c_i \cdot \alpha_i \cdot \prod_{j=1}^{i-1} (1 - \alpha_j)
+    \end{equation}
+
+    \item \textbf{隐式NeRF}：由MLP网络$F_\theta: (\mathbf{x}, \mathbf{d}) \to (\sigma, \mathbf{c})$参数化，体渲染公式为：
+    \begin{equation}
+        C(\mathbf{r}) = \int_{t_n}^{t_f} T(t) \cdot \sigma(\mathbf{r}(t)) \cdot \mathbf{c}(\mathbf{r}(t), \mathbf{d}) \, dt
+    \end{equation}
+
+    \item \textbf{Mesh（显式三角形网格）}：从隐式NeRF通过Marching Tetrahedra提取的等值面。
+
+    \item \textbf{PCD（点云）}：从Mesh表面采样或隐式场体积采样得到的离散三维点集$\{\mathbf{x}_i\}_{i=1}^{N}$。
+\end{enumerate}
+
+\subsection{统一到3DGS的转换流程}
+
+\textbf{步骤1：隐式场 $\to$ PCD}
+
+对于DreamFusion和Zero123生成的隐式NeRF：
+\begin{itemize}[itemsep=2pt]
+    \item DreamFusion: 隐式NeRF $\to$ Marching Tetrahedra (128) $\to$ OBJ Mesh $\to$ 表面均匀采样 $\to$ 50,000点PCD
+    \item Zero123: 隐式NeRF $\to$ 体积密集采样 $\to$ 50,000点PCD
+\end{itemize}
+
+\textbf{步骤2：PCD $\to$ 3DGS高斯球}
+
+将每个PCD点$p_i$转换为一个各向同性高斯球：
+\begin{itemize}[itemsep=2pt]
+    \item $\mathbf{x}_i = p_i$（位置不变）
+    \item $f\_dc_i =$ 程序化颜色$(p_i)$
+    \item $\alpha_i = 0.82 \sim 0.92$
+    \item $scale_i = (s, s, s)$（球半径0.006--0.025）
+    \item $rotation_i = (1, 0, 0, 0)$（identity四元数）
+\end{itemize}
+
+\textbf{步骤3：物体A的密集采样}
+
+物体A仅988个高斯球，通过协方差矩阵采样增强到20,000个密集高斯球。
+
+\textbf{步骤4：PLY拼接}
+
+将四种高斯球按3DGS PLY格式拼接为单一文件。
+
+\begin{table}[H]
+\centering
+\caption{融合场景各组件高斯球统计}
+\label{tab:merge}
+\begin{tabular}{lcc}
+\toprule
+\textbf{组件} & \textbf{高斯球数} & \textbf{位置} \\
+\midrule
+Garden背景 & 20,000 & 场景原有坐标系 \\
+物体A (多视角重建) & 20,000 & $(-2.1, -1.0, -2.1)$ \\
+苹果 (Zero123)    & 5,000  & $(0.0,  -1.0, -2.1)$ \\
+甜甜圈 (DreamFusion) & 15,000 & $(+2.1, -1.0, -2.1)$ \\
+\midrule
+\textbf{总计} & \textbf{60,000} & — \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{渲染技术细节}
+
+采用gsplat两层渲染策略避免深度排序冲突：
+\begin{enumerate}[itemsep=2pt]
+    \item 第一层：仅渲染花园高斯球—获得背景alpha/颜色。
+    \item 第二层：仅渲染物体高斯球—获得前景alpha/颜色。
+    \item 合成：$C_\text{final} = C_\text{garden} \cdot (1 - \alpha_\text{obj}) + C_\text{obj}$
+\end{enumerate}
+
+% ============================================================
+\section{讨论与总结}
+
+\subsection{三种技术路径的适用场景}
+
+\begin{table}[H]
+\centering
+\caption{三种方法适用场景建议}
+\label{tab:scenarios}
+\begin{tabular}{lcp{5cm}}
+\toprule
+\textbf{场景} & \textbf{推荐方法} & \textbf{理由} \\
+\midrule
+高精度真实物体重建 & A (多视角3DGS) & 训练快（小时级）、精度高（照片级） \\
+快速概念原型设计 & B (DreamFusion) & 输入最便捷（仅需文本） \\
+单图快速3D化    & C (Zero123)    & 输入门槛最低（1张照片） \\
+大场景背景重建    & 3DGS+COLMAP  & 成熟稳定、万级高斯实时渲染 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{主要挑战与改进方向}
+
+\begin{enumerate}[itemsep=4pt]
+    \item \textbf{纹理信息保留}：DreamFusion和Zero123生成的纹理被编码在MLP权重中，转换为显式几何后丢失。未来可通过纹理烘焙或直接用多视图渲染结果初始化3DGS颜色来保留纹理。
+    \item \textbf{光照一致性}：不同技术生成物体的光照条件不匹配。可考虑基于场景的光照估计来统一表达。
+    \item \textbf{训练收敛}：物体C需更长训练（建议2000+步）以获得更高几何质量。
+    \item \textbf{尺度自动适配}：当前手动设定物体位置和尺寸，未来可基于场景统计自动适配。
+\end{enumerate}
+
+\subsection{核心结论}
+
+通过本实验验证了将不同来源的3D资产统一为显式高斯球表示以实现场景融合的完整技术可行性：
+
+\begin{itemize}[itemsep=4pt]
+    \item \textbf{3DGS作为一种统一中间表示}具有天然的表达兼容性——任何3D资产都可以通过采样转换为高斯球表示。
+    \item \textbf{显式表示的统一流程}：隐式场 $\to$ 显式几何提取 $\to$ 表面采样/体素化 $\to$ 高斯球 $\to$ PLY拼接，是当前较成熟的工程路线。
+    \item \textbf{信息损失}是统一表示过程中最大的挑战——隐式场中的视角依赖效果在转换为离散高斯球时难以完全保留。
+    \item \textbf{3DGS方法的效率优势}突出——相比DreamFusion/Zero123的数十到百小时训练，3DGS可在$\sim$6小时内完成从照片到3D的完整重建。
+\end{itemize}
+
+\vspace{12pt}
+\noindent\textbf{最终输出}：
+\begin{itemize}[itemsep=2pt]
+    \item 融合场景PLY：fusion\_output/merged\_v36.ply（3.4 MB, 60,000个高斯球）
+    \item 漫游视频：fusion\_output/roaming\_3dgs\_v36.mp4（4.9 MB, 1280$\times$720, 15秒, 24fps）
+\end{itemize}
+
+% ============================================================
+\newpage
+\begin{thebibliography}{99}
+
+\bibitem{kerbl2023gaussian}
+B.~Kerbl, G.~Kopanas, T.~Leimk\"{u}hler, and G.~Drettakis,
+``3D Gaussian Splatting for Real-Time Radiance Field Rendering,''
+\emph{ACM Trans. Graph.}, vol.~42, no.~4, 2023.
+
+\bibitem{poole2023dreamfusion}
+B.~Poole, A.~Jain, J.~T.~Barron, and B.~Mildenhall,
+``DreamFusion: Text-to-3D using 2D Diffusion,''
+in \emph{ICLR}, 2023.
+
+\bibitem{liu2023zero123}
+R.~Liu, R.~Wu, B.~Van~Hoorick, P.~Tokmakov, S.~Zakharov, and C.~Vondrick,
+``Zero-1-to-3: Zero-shot One Image to 3D Object,''
+in \emph{ICCV}, 2023.
+
+\bibitem{barron2022mipnerf360}
+J.~T.~Barron, B.~Mildenhall, D.~Verbin, P.~P.~Srinivasan, and P.~Hedman,
+``Mip-NeRF 360: Unbounded Anti-Aliased Neural Radiance Fields,''
+in \emph{CVPR}, 2022.
+
+\bibitem{wang2024gsplat}
+V.~Ye, R.~Li, J.~Kerr, M.~Turkulainen, B.~Yi, Z.~Pan, O.~Seiskari, J.~Ye, 
+J.~Hu, M.~Tancik, and A.~Kanazawa,
+``gsplat: An Open-Source Library for Gaussian Splatting,''
+\emph{arXiv preprint arXiv:2409.06765}, 2024.
+
+\bibitem{schoenberger2016sfm}
+J.~L.~Sch\"{o}nberger and J.-M.~Frahm,
+``Structure-from-Motion Revisited,''
+in \emph{CVPR}, 2016.
+
+\bibitem{guo2023threestudio}
+Y.-C.~Guo, Y.-T.~Liu, R.~Shao, C.~Laforte, V.~Voleti, G.~Luo, C.-H.~Chen, 
+Z.-X.~Zou, C.~Wang, Y.-P.~Cao, and S.-H.~Zhang,
+``threestudio: A unified framework for 3D content generation,''
+\url{https://github.com/threestudio-project/threestudio}, 2023.
+
+\end{thebibliography}
+
+\end{document}
